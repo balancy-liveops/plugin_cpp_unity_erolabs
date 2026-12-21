@@ -1,0 +1,5 @@
+{
+    "name": "Balancy.Platforms.Erolabs",
+    "references": ["Balancy", "Balancy.Payments", "Games.Coresdk.Unity"],
+    "defineConstraints": ["!DISABLE_EROLABS"]
+}
