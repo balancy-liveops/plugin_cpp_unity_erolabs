@@ -1,7 +1,7 @@
 {
 	"name": "co.balancy.erolabs",
 	"displayName": "Balancy Erolabs",
-	"version": "1.0.1",
+	"version": "1.0.2",
 	"unity": "2022.3",
 	"description": "EroLabs platform integration for Balancy.",
 	"keywords": [
@@ -38,8 +38,7 @@
 	},
 	"dependencies": {
 		"co.balancy.unity-purchasing": "1.5.8",
-        "co.balancy.unity": "1.10.0",
-        "com.unity.nuget.newtonsoft-json": "3.2.1"
+        "co.balancy.unity": "1.10.0"
 	},
 	"documentationUrl": "https://en.docsv2.balancy.dev",
 	"changelogUrl": "https://en.docsv2.balancy.dev/release_notes/"

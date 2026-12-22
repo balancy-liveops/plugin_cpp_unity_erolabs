@@ -1,15 +1,12 @@
 using System;
-using System.Collections;
 using System.Globalization;
+using System.Threading.Tasks;
 using Balancy.Core;
 using Balancy.Payments;
-using Erolabs.Sdk.Unity;
-using Games.Coresdk.Unity;
+using Erolabs.Sdk;
 using UnityEngine;
 #if UNITY_WEBGL && !UNITY_EDITOR
 using System.Runtime.InteropServices;
-using Newtonsoft.Json;
-using UnityEngine.Networking;
 #endif
 
 namespace Balancy.Platforms.Erolabs
@@ -26,49 +23,31 @@ namespace Balancy.Platforms.Erolabs
     public sealed class ErolabsNetwork
     {
         private static ErolabsNetwork _instance;
-        private readonly ErolabsRunner _runner;
         private readonly ErolabsPurchaseSystem _payments;
-        private ProfileResult.user_info _profile;
-        private string _authenticatedId;
+        private SdkUserProfile? _profile;
+        private string _authenticatedId; // EroLabs user that owns the current Balancy session.
+        private string _token; // Exchange token the Balancy server received last.
         private bool _busy;
 #if UNITY_WEBGL && !UNITY_EDITOR
-        [DllImport("__Internal")] private static extern string BalancyErolabs_Token();
         [DllImport("__Internal")] private static extern string BalancyErolabs_Locale();
-        private const string WebOrigin = "https://paaypi.ebuajk.com";
-        private string _webToken;
-
-        // A browser host may provide its own account binding UI and return the new launch token.
-        public Action<string, string, Action<string>> OpenWebBinding { get; set; }
-#else
-        private bool _initialized;
 #endif
 
-        public static ErolabsNetwork ErolabsInstance
-        {
-            get
-            {
-                if (_instance == null || _instance._runner == null)
-                    _instance = new ErolabsNetwork();
-                return _instance;
-            }
-        }
+        public static ErolabsNetwork ErolabsInstance => _instance ??= new ErolabsNetwork();
 
-        private ErolabsNetwork()
-        {
-            var host = new GameObject("BalancyErolabs");
-            UnityEngine.Object.DontDestroyOnLoad(host);
-            _runner = host.AddComponent<ErolabsRunner>();
-            _payments = new ErolabsPurchaseSystem(this);
-        }
+        // Statics survive entering play mode when domain reload is disabled.
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetInstance() => _instance = null;
+
+        private ErolabsNetwork() => _payments = new ErolabsPurchaseSystem(this);
 
         // Register from Start, after Unity IAP's RuntimeInitializeOnLoadMethod.
         public void Initialize() => BalancyPaymentManager.SetPaymentSystem(_payments);
 
-        public ProfileResult.user_info GetUserInfo() => _profile;
-        public bool IsGuest() => string.IsNullOrEmpty(_profile?.account);
+        public SdkUserProfile? GetUserInfo() => _profile;
+        public bool IsGuest() => _profile?.Guest ?? true;
 
         internal string AuthenticatedId =>
-            !_busy && _profile?.user_id == _authenticatedId ? _authenticatedId : null;
+            !_busy && _profile?.UserId == _authenticatedId && SdkManager.Instance.IsAuthenticated ? _authenticatedId : null;
 
         public string GameAccountID
         {
@@ -76,7 +55,7 @@ namespace Balancy.Platforms.Erolabs
             {
                 if (_profile == null) return null;
                 var customId = Profiles.System?.GeneralInfo?.CustomId;
-                return IsGuest() || string.IsNullOrEmpty(customId) ? _profile.user_id : customId;
+                return IsGuest() || string.IsNullOrEmpty(customId) ? _profile.Value.UserId : customId;
             }
             set
             {
@@ -103,11 +82,14 @@ namespace Balancy.Platforms.Erolabs
         private static Responses.AuthResponseData Failure(string message) =>
             new Responses.AuthResponseData { ErrorCode = -1, ErrorMessage = message };
 
+        private static bool TryParseGameId(string gameId, out int id) =>
+            int.TryParse(gameId, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id > 0;
+
         private bool Begin(string gameId, Action<Responses.AuthResponseData> callback)
         {
             string error = null;
             if (_busy || _payments.InProgress) error = "erolabs_busy";
-            else if (string.IsNullOrEmpty(gameId)) error = "erolabs_game_id_required";
+            else if (!TryParseGameId(gameId, out _)) error = "erolabs_game_id_required";
             else if (Controller.Config?.BalancyPlatform != Constants.BalancyPlatform.Erolabs)
                 error = "erolabs_platform_required";
 
@@ -120,142 +102,144 @@ namespace Balancy.Platforms.Erolabs
             return true;
         }
 
-        public void Login(string gameId, Action<Responses.AuthResponseData> onResult)
+        // Runs an SDK call, initializing the SDK first unless the game has already done it.
+        private async Task<SdkResult<SdkUserProfile>> Request(string gameId, Func<ISdkManager, Task<SdkResult<SdkUserProfile>>> call)
+        {
+            SdkResult<SdkUserProfile> result;
+            try
+            {
+                var sdk = SdkManager.Instance;
+                var ready = SdkResult.Success();
+                if (!sdk.IsInitialized)
+                {
+                    TryParseGameId(gameId, out var id);
+                    ready = await sdk.InitializeAsync(new SdkOptions { GameId = id });
+                }
+                if (ready.IsSuccess)
+                {
+                    sdk.UserStateChanged -= OnUserStateChanged;
+                    sdk.UserStateChanged += OnUserStateChanged;
+                    result = await call(sdk);
+                }
+                else result = SdkResult<SdkUserProfile>.Failure(ready.ErrorCode, ready.Message, ready.Exception);
+            }
+            catch (Exception e)
+            {
+                result = SdkResult<SdkUserProfile>.Failure(ErrorCode.Unknown, e.Message, e);
+            }
+            if (!result.IsSuccess) Debug.LogWarning($"EroLabs request failed: {result.ErrorCode} {result.Message}");
+            return result;
+        }
+
+        // The player can also top up, bind or log out in the page behind the SDK's floating button.
+        private void OnUserStateChanged(SdkUserStateChangedEventArgs args)
+        {
+            if (args.Reason == SdkUserStateChangeReason.Logout || args.Reason == SdkUserStateChangeReason.SessionExpired)
+            {
+                _profile = null;
+                return;
+            }
+            // A pending call applies its own result.
+            if (_busy || _profile == null || !args.HasUserProfile) return;
+            _profile = args.UserProfile;
+            // Binding gives a guest a new user ID. The next login links it to the current Balancy player.
+            if (args.Reason == SdkUserStateChangeReason.AccountBound && args.UserProfile.UserId != _authenticatedId)
+                _authenticatedId = null;
+        }
+
+        private static Task<Responses.AuthResponseData> SignIn(string userId, string token)
+        {
+            var done = new TaskCompletionSource<Responses.AuthResponseData>();
+            API.Auth.WithErolabs(userId, token, response => done.TrySetResult(response));
+            return done.Task;
+        }
+
+        private static Task<Responses.ResponseData> SignOut()
+        {
+            var done = new TaskCompletionSource<Responses.ResponseData>();
+            API.Auth.SignOut(response => done.TrySetResult(response));
+            return done.Task;
+        }
+
+        private async Task<Responses.AuthResponseData> Authenticate(SdkUserProfile profile)
+        {
+            // The exchange token carries both the access token and the EroLabs device ID,
+            // so the server can read the profile and charge coins with it.
+            var token = SdkManager.Instance.GetUserExchangeToken();
+            if (string.IsNullOrEmpty(profile.UserId) || !token.IsSuccess || string.IsNullOrEmpty(token.Value))
+                return Failure("erolabs_profile_unavailable");
+
+            var response = await SignIn(profile.UserId, token.Value);
+            if (response.Success)
+            {
+                _profile = profile;
+                _authenticatedId = profile.UserId;
+                _token = token.Value;
+            }
+            return response;
+        }
+
+        // The SDK renews its token while the game runs, but the server charges with the one from the last sign-in.
+        internal async Task<bool> RefreshSession()
+        {
+            if (AuthenticatedId == null) return false;
+            var token = SdkManager.Instance.GetUserExchangeToken();
+            return token.IsSuccess && (token.Value == _token || (await Authenticate(_profile.Value)).Success);
+        }
+
+        public async void Login(string gameId, Action<Responses.AuthResponseData> onResult)
         {
             if (!Begin(gameId, onResult)) return;
             Initialize();
-            _authenticatedId = null;
             _profile = null;
-            LoadProfile(gameId, (profile, token) => Authenticate(gameId, profile, token, null, onResult));
-        }
 
-        public void ReloadProfile(string gameId, Action<ProfileResult.user_info> onResult)
-        {
-            if (!Begin(gameId, _ => onResult?.Invoke(null))) return;
-            LoadProfile(gameId, (profile, token) =>
+            var login = await Request(gameId, sdk => sdk.LoginAsync());
+            var response = Failure("erolabs_profile_unavailable");
+            if (login.IsSuccess)
             {
-                if (string.IsNullOrEmpty(profile?.user_id) || string.IsNullOrEmpty(token))
-                    profile = null;
-                if (profile?.user_id != _authenticatedId) _authenticatedId = null;
-                _profile = profile;
-                _busy = false;
-                onResult?.Invoke(profile);
-            });
-        }
-
-        private void LoadProfile(string gameId, Action<ProfileResult.user_info, string> done)
-        {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            if (string.IsNullOrEmpty(_webToken)) _webToken = BalancyErolabs_Token();
-            _runner.StartCoroutine(WebProfile(_webToken, done));
-#else
-            _runner.StartCoroutine(NativeProfile(gameId, done));
-#endif
-        }
-
-#if UNITY_WEBGL && !UNITY_EDITOR
-        private static IEnumerator WebProfile(string token, Action<ProfileResult.user_info, string> done)
-        {
-            ProfileResult.user_info profile = null;
-            if (!string.IsNullOrEmpty(token))
-            {
-                using var request = UnityWebRequest.Get(WebOrigin + "/api/getUserInfo");
-                request.timeout = 20;
-                request.SetRequestHeader("Authorization", token);
-                yield return request.SendWebRequest();
-                if (request.result == UnityWebRequest.Result.Success)
+                // The server links an unknown EroLabs user to the current Balancy player.
+                // After an account switch that player belongs to somebody else.
+                if (_authenticatedId != null && _authenticatedId != login.Value.UserId)
                 {
-                    try { profile = JsonConvert.DeserializeObject<ProfileResult.ProfileData>(request.downloadHandler.text)?.user_info; }
-                    catch (JsonException) { Debug.LogWarning("Invalid EroLabs profile response"); }
+                    _authenticatedId = null;
+                    await SignOut();
                 }
+                response = await Authenticate(login.Value);
+                if (response.Success) await LinkGameAccount(gameId);
             }
-            done(profile, token);
+            _busy = false;
+            onResult?.Invoke(response);
         }
 
-        private static IEnumerator WebBind(string gameId, string accountId, string token, Action<bool> done)
+        private async Task LinkGameAccount(string gameId)
         {
-            var form = new WWWForm();
-            form.AddField("game_id", gameId);
-            form.AddField("game_account", accountId);
-            form.AddField("platform", Platform.R18.ToString());
-            using var request = UnityWebRequest.Post(WebOrigin + "/api/accountBindGame", form);
-            request.timeout = 20;
-            request.SetRequestHeader("Authorization", token);
-            yield return request.SendWebRequest();
-            bool success = false;
-            if (request.result == UnityWebRequest.Result.Success)
+            var accountId = GameAccountID;
+            if (IsGuest())
             {
-                try { success = JsonConvert.DeserializeObject<ProfileResult.ProfileData>(request.downloadHandler.text)?.result == "0000"; }
-                catch (JsonException) { Debug.LogWarning("Invalid EroLabs binding response"); }
-            }
-            done(success);
-        }
-#else
-        private IEnumerator NativeProfile(string gameId, Action<ProfileResult.user_info, string> done)
-        {
-            if (!_initialized)
-                yield return ErolabsSDK.Initialize(ok => _initialized = ok);
-            if (!_initialized)
-            {
-                done(null, null);
-                yield break;
-            }
-            ErolabsSDK.OpenLogin(gameId, result =>
-                done(result?.IsSuccess == true ? result.Data?.user_info : null, ErolabsSDK.Token));
-        }
-#endif
-
-        private void Authenticate(string gameId, ProfileResult.user_info profile, string token,
-            string guestAccount, Action<Responses.AuthResponseData> callback)
-        {
-            void Finish(Responses.AuthResponseData response)
-            {
-                _busy = false;
-                callback?.Invoke(response);
-            }
-
-            if (string.IsNullOrEmpty(profile?.user_id) || string.IsNullOrEmpty(token) ||
-                (guestAccount != null && string.IsNullOrEmpty(profile.account)))
-            {
-                Finish(Failure(guestAccount == null ? "erolabs_profile_unavailable" : "erolabs_guest_not_bound"));
+                // Binding a guest opens a page, so only prepare the ID for BindGuest and the floating button.
+                SdkManager.Instance.SetGameAccountId(accountId);
                 return;
             }
 
-            API.Auth.WithErolabs(profile.user_id, token, result =>
+            if (!_profile.Value.IsGameAccountLinked)
             {
-                if (!result.Success)
-                {
-                    Finish(result);
-                    return;
-                }
-                _profile = profile;
-                _authenticatedId = profile.user_id;
-#if UNITY_WEBGL && !UNITY_EDITOR
-                _webToken = token;
-#endif
-                if (guestAccount != null)
-                {
-                    GameAccountID = guestAccount;
-                    Finish(result);
-                    return;
-                }
-
-                var accountId = GameAccountID;
-                void Bound(bool success)
-                {
-                    if (success) GameAccountID = accountId;
-                    else Debug.LogWarning("EroLabs account binding not confirmed. The account may already be linked.");
-                    Finish(result);
-                }
-#if UNITY_WEBGL && !UNITY_EDITOR
-                _runner.StartCoroutine(WebBind(gameId, accountId, token, Bound));
-#else
-                ErolabsSDK.PostAccountBindGame(gameId, accountId, binding => Bound(binding?.IsSuccess == true));
-#endif
-            });
+                var bound = await Request(gameId, sdk => sdk.BindAccountAsync(accountId));
+                if (!bound.IsSuccess) return;
+                _profile = bound.Value;
+            }
+            GameAccountID = _profile.Value.IsGameAccountLinked ? _profile.Value.GameAccountId : accountId;
         }
 
-        public void BindGuest(string gameId, Action<Responses.AuthResponseData> onResult)
+        public async void ReloadProfile(string gameId, Action<SdkUserProfile?> onResult)
+        {
+            if (!Begin(gameId, _ => onResult?.Invoke(null))) return;
+            var info = await Request(gameId, sdk => sdk.GetUserInfoAsync());
+            if (info.IsSuccess) _profile = info.Value;
+            _busy = false;
+            onResult?.Invoke(info.IsSuccess ? info.Value : (SdkUserProfile?)null);
+        }
+
+        public async void BindGuest(string gameId, Action<Responses.AuthResponseData> onResult)
         {
             if (AuthenticatedId == null || !IsGuest())
             {
@@ -263,75 +247,57 @@ namespace Balancy.Platforms.Erolabs
                 return;
             }
             if (!Begin(gameId, onResult)) return;
-            var accountId = GameAccountID;
-            void Complete(ProfileResult.user_info profile, string token) =>
-                Authenticate(gameId, profile, token, accountId, onResult);
-#if UNITY_WEBGL && !UNITY_EDITOR
-            if (OpenWebBinding == null)
-            {
-                // A portal may already have completed registration in another tab.
-                _runner.StartCoroutine(WebProfile(_webToken, Complete));
-                return;
-            }
 
-            bool handled = false;
-            void OnWebBound(string token)
+            var accountId = GameAccountID;
+            var bound = await Request(gameId, sdk => sdk.BindAccountAsync(accountId));
+            var response = Failure("erolabs_guest_not_bound");
+            if (bound.IsSuccess && !bound.Value.Guest)
             {
-                if (handled) return;
-                handled = true;
-                _runner.StartCoroutine(WebProfile(token, Complete));
+                // The guest no longer exists, even if the Balancy sign-in below fails.
+                _profile = bound.Value;
+                _authenticatedId = null;
+                response = await Authenticate(bound.Value);
+                if (response.Success)
+                    GameAccountID = bound.Value.IsGameAccountLinked ? bound.Value.GameAccountId : accountId;
             }
-            try { OpenWebBinding(gameId, accountId, OnWebBound); }
-            catch (Exception) { OnWebBound(null); }
-#else
-            ErolabsSDK.OpenAccountBindGame(gameId, accountId, result =>
-                Complete(result?.IsSuccess == true ? result.Data?.user_info : null, ErolabsSDK.Token));
-#endif
+            _busy = false;
+            onResult?.Invoke(response);
         }
 
         public void BuyCoins()
         {
-            if (AuthenticatedId == null) return;
-#if UNITY_WEBGL && !UNITY_EDITOR
-            Application.OpenURL(WebOrigin + "/payment?jwt=" + Uri.EscapeDataString(_webToken) +
-                "&lang=" + Uri.EscapeDataString(GetLocalInfo().Language));
-#else
-            ErolabsSDK.OpenPayment();
-#endif
+            if (AuthenticatedId != null) _ = SdkManager.Instance.OpenTopUpPageAsync();
         }
 
-        public void Logout(Action<Responses.ResponseData> onResult)
+        public async void Logout(Action<Responses.ResponseData> onResult)
         {
-            if (_busy || _payments.InProgress || _authenticatedId == null)
+            var loggedOut = _authenticatedId == null && _profile == null;
+            if (_busy || _payments.InProgress || loggedOut)
             {
-                onResult?.Invoke(Failure(_authenticatedId == null ? "erolabs_login_required" : "erolabs_busy"));
+                onResult?.Invoke(Failure(loggedOut ? "erolabs_login_required" : "erolabs_busy"));
                 return;
             }
             _busy = true;
-            void SignOut()
+
+            Responses.ResponseData response;
+            try
+            {
+                var logout = await SdkManager.Instance.LogoutAsync();
+                response = logout.IsSuccess ? null : Failure(logout.Message ?? "erolabs_logout_failed");
+            }
+            catch (Exception e)
+            {
+                response = Failure(e.Message);
+            }
+            if (response == null)
             {
                 _profile = null;
                 _authenticatedId = null;
-                API.Auth.SignOut(result =>
-                {
-                    _busy = false;
-                    onResult?.Invoke(result);
-                });
+                _token = null;
+                response = await SignOut();
             }
-#if UNITY_WEBGL && !UNITY_EDITOR
-            _webToken = null;
-            SignOut();
-#else
-            ErolabsSDK.OpenLogout(result =>
-            {
-                if (result != null && result.Exception == null) SignOut();
-                else
-                {
-                    _busy = false;
-                    onResult?.Invoke(Failure(result?.Exception?.Message ?? "erolabs_logout_failed"));
-                }
-            });
-#endif
+            _busy = false;
+            onResult?.Invoke(response);
         }
     }
 }

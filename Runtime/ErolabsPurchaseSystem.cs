@@ -66,13 +66,20 @@ namespace Balancy.Platforms.Erolabs
             }
 
             InProgress = true;
-            API.GetProduct(productInfo.ProductId, response =>
+            API.GetProduct(productInfo.ProductId, async response =>
             {
                 var product = response.Product;
                 if (!response.Success || product == null || product.ProductId != productInfo.ProductId)
                 {
                     InProgress = false;
                     API.FailHardPurchase(productInfo, response.ErrorMessage ?? "product_not_found");
+                    return;
+                }
+
+                if (!await _network.RefreshSession())
+                {
+                    InProgress = false;
+                    API.FailHardPurchase(productInfo, "erolabs_login_required");
                     return;
                 }
 
